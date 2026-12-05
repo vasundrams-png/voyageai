@@ -4,6 +4,7 @@ from pydantic import BaseModel
 import re
 import os
 import requests
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import HTTPException
 from dotenv import load_dotenv
 from google import genai
@@ -17,6 +18,13 @@ app = FastAPI(
     title="VoyageAI",
     description="Multilingual Voice-First Travel Concierge",
     version="1.0.0"
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 class ChatRequest(BaseModel):

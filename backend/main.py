@@ -429,7 +429,13 @@ def plan_trip(request: ChatRequest):
         return_date=details.get("return_date")
         )
         
-        flight_result = search_flights(flight_request)
+        try:
+            flight_result = search_flights(flight_request)
+        except Exception as e:
+            flight_result = {
+            "error": "Flight results currently unavailable",
+            "details": str(e)
+            }
         try:
             weather_result = get_weather(
             WeatherRequest(destination=details["destination"])

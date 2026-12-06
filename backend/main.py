@@ -449,7 +449,7 @@ def plan_trip(request: ChatRequest):
         }
 
     except Exception as e:
-    print("PLAN-TRIP ERROR:", repr(e))
+        print("PLAN-TRIP ERROR:", repr(e))
         raise HTTPException(
             status_code=502,
             detail=f"Trip planning failed: {str(e)}"

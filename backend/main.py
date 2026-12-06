@@ -430,9 +430,15 @@ def plan_trip(request: ChatRequest):
         )
         
         flight_result = search_flights(flight_request)
-        weather_result = get_weather(
-        WeatherRequest(destination=details["destination"])
+        try:
+            weather_result = get_weather(
+            WeatherRequest(destination=details["destination"])
         )
+        except Exception as e:
+            weather_result = {
+            "error": "Weather service temporarily unavailable",
+            "details": str(e)
+            }
 
         # Step 4: Return complete result
         return {

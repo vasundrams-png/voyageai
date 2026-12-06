@@ -7,13 +7,53 @@ import requests
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import HTTPException
 from dotenv import load_dotenv
-from google import genai
-load_dotenv()
+load_dotenv(override=True)
 
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
-)
+gemini_key = os.getenv("GEMINI_API_KEY")
 
+print("Gemini key loaded:", bool(gemini_key))
+print("Gemini key format:", gemini_key[:4] if gemini_key else "MISSING")
+
+
+
+def generate_gemini_content(prompt, json_mode=False):
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Gemini API key is missing"
+        )
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+
+    headers = {
+        "x-goog-api-key": api_key
+    }
+
+    payload = {
+        "contents": [
+            {"parts": [{"text": prompt}]}
+        ]
+    }
+
+    if json_mode:
+        payload["generationConfig"] = {
+            "responseMimeType": "application/json"
+        }
+
+    response = requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    return data["candidates"][0]["content"]["parts"][0]["text"]
 app = FastAPI(
     title="VoyageAI",
     description="Multilingual Voice-First Travel Concierge",
@@ -62,135 +102,101 @@ def chat(request: ChatRequest):
         "ai_response": f"Hello! I received your travel request: {request.message}"
     }
 
+
 @app.post("/extract-intent")
 def extract_intent(request: ChatRequest):
 
-    message = request.message
-    message = re.sub(
-        r"\b([A-Za-z]+)\s+ku\b",
-        r"to \1",
-        message,
-        flags=re.IGNORECASE
-    )
+    prompt = f"""
+    Extract travel information from the user's message.
 
-    message = re.sub(
-        r"\bnaal\b",
-        "days",
-        message,
-        flags=re.IGNORECASE
-    )
+    User message: {request.message}
 
-    destination_match = re.search(
-        r"\b(?:to|visit)\s+([A-Za-z][A-Za-z\s-]*?)(?=\s+(?:for|within|under|with|on|budget)\b|[,.!?]|$)",
-        message,
-        re.IGNORECASE
-    )
+    Return ONLY valid JSON with these fields:
+    {{
+        "destination": "destination name or null",
+        "duration_days": number or null,
+        "budget_inr": number or null,
+        "travellers": number or null
+    }}
 
-    duration_match = re.search(
-        r"\b(\d+)\s*[- ]?\s*days?\b",
-        message,
-        re.IGNORECASE
-    )
+    Rules:
+    - Understand English and Tanglish.
+    - Convert budget to INR.
+    - If the user says "3 friends", travellers means 4
+      (the user plus 3 friends).
+    - Do not guess missing information.
+    """
 
-    budget_match = re.search(
-        r"(?:₹|rs\.?|rupees)\s*([\d,]+)|(?:within|under|budget(?:\s+of)?)\s*(?:₹|rs\.?|rupees)?\s*([\d,]+)",
-        message,
-        re.IGNORECASE
-    )
-    travellers_match = re.search(
-    r"\b(\d+)\s*(?:people|persons|travellers|travelers|members)\b",
-    message,
-    re.IGNORECASE
-    )
+    try:
+       import json
+       response_text = generate_gemini_content(prompt, json_mode=True)
+       travel_details = json.loads(response_text)
+       return travel_details
 
-    return {
-        "destination": destination_match.group(1).strip() if destination_match else None,
-        "duration_days": int(duration_match.group(1)) if duration_match else None,
-        "budget_inr": int((budget_match.group(1) or budget_match.group(2)).replace(",", "")) if budget_match else None,
-        "travellers": int(travellers_match.group(1)) if travellers_match else None
-    }
-destinations = {
-    "ooty": {
-        "day_activities": [
-            ["Visit Ooty Lake", "Explore the Botanical Garden", "Enjoy a toy train ride"],
-            ["Visit Doddabetta Peak", "Explore the Tea Museum", "Visit Rose Garden"],
-            ["Visit Pykara Lake", "Explore Pykara Waterfalls", "Enjoy local shopping"]
-        ]
-    },
-    "chennai": {
-        "day_activities": [
-            ["Visit Marina Beach", "Explore Kapaleeshwarar Temple", "Visit San Thome Basilica"],
-            ["Explore Fort St. George", "Visit Government Museum", "Enjoy shopping at T. Nagar"],
-            ["Visit Elliot's Beach", "Explore Besant Nagar", "Enjoy local food"]
-        ]
-    },
-    "pondicherry": {
-        "day_activities": [
-            ["Explore French Quarter", "Visit Rock Beach", "Visit White Town"],
-            ["Visit Auroville", "Explore Serenity Beach", "Enjoy local cafes"],
-            ["Visit Paradise Beach", "Explore local markets", "Visit Sri Aurobindo Ashram"]
-        ]
-    }
-}
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Travel intent extraction failed: {str(e)}"
+        )
+
+
 @app.post("/itinerary")
 def generate_itinerary(request: ItineraryRequest):
 
-    destination = request.destination.lower()
+    if request.duration_days <= 0 or request.travellers <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Duration and travellers must be greater than zero"
+        )
 
-    if destination not in destinations:
-        return {"error": "Sorry, this destination is not supported yet."}
+    prompt = f"""
+    You are VoyageAI, an intelligent travel planning assistant.
 
-    activities = destinations[destination]["day_activities"]
-    estimated_cost = (
-    1500 * request.travellers * request.duration_days
-)
+    Create a personalised {request.duration_days}-day travel itinerary
+    for {request.destination}.
 
-    if request.budget_inr is None:
-        budget_status = "Budget not provided"
-    elif estimated_cost <= request.budget_inr:
-        budget_status = "Within budget"
-    else:
-        budget_status = "Over budget"
-    if budget_status == "Budget not provided":
-        budget_recommendation = "Please provide your travel budget."
+    Number of travellers: {request.travellers}
+    Budget in INR: {request.budget_inr}
 
-    elif budget_status == "Within budget":
-        budget_recommendation = "Great! Your trip fits within your budget."
+    Return a day-by-day itinerary with 3 activities per day.
 
-    else:
-        budget_recommendation = "Consider reducing your trip duration or number of travellers to save money."
-    itinerary = []
+    Include:
+    - Day number
+    - Places to visit
+    - Suggested activities
+    - Travel tips
 
-    for day in range(request.duration_days):
+    Return the result in clear, structured JSON format.
+    """
 
-        daily_plan = activities[day % len(activities)]
+    try:
+        import json
 
-        itinerary.append({
-            "day": day + 1,
-            "activities": daily_plan
-        })
+        response_text = generate_gemini_content(prompt, json_mode=True)
+        itinerary = json.loads(response_text)
 
-    return {
-    "destination": request.destination,
-    "duration_days": request.duration_days,
-    "travellers": request.travellers,
-    "budget_inr": request.budget_inr,
-    "estimated_cost": estimated_cost,
-    "budget_status": budget_status,
-    "budget_recommendation": budget_recommendation,
-    "itinerary": itinerary
-}
+        return {
+            "destination": request.destination,
+            "duration_days": request.duration_days,
+            "travellers": request.travellers,
+            "budget_inr": request.budget_inr,
+            "itinerary": itinerary
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini itinerary generation failed: {str(e)}"
+        )
+
 @app.post("/gemini-chat")
 def gemini_chat(request: ChatRequest):
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=request.message
-    )
+    response_text = generate_gemini_content(request.message)
 
     return {
         "user_message": request.message,
-        "gemini_response": response.text
+        "gemini_response": response_text
     }
 @app.post("/flights")
 def search_flights(request: FlightRequest):
@@ -204,17 +210,16 @@ def search_flights(request: FlightRequest):
         )
 
     params = {
-        "engine": "google_flights",
-        "api_key": api_key,
-        "departure_id": request.departure_id,
-        "arrival_id": request.arrival_id,
-        "outbound_date": request.outbound_date,
-        "adults": request.adults,
-        "currency": "INR",
-        "hl": "en",
-        "gl": "in"
+    "engine": "google_flights",
+    "api_key": api_key,
+    "departure_id": request.departure_id,
+    "arrival_id": request.arrival_id,
+    "outbound_date": request.outbound_date,
+    "adults": request.adults,
+    "currency": "INR",
+    "hl": "en",
+    "gl": "in"
     }
-
     if request.return_date:
         params["return_date"] = request.return_date
         params["type"] = "1"
@@ -294,6 +299,7 @@ def get_weather(request: WeatherRequest):
             "https://geocoding-api.open-meteo.com/v1/search",
             params={
                 "name": request.destination,
+                "countryCode": "IN" if request.destination.lower() == "goa" else None,
                 "count": 1,
                 "language": "en",
                 "format": "json"
@@ -340,3 +346,104 @@ def get_weather(request: WeatherRequest):
 
     except requests.RequestException as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+@app.post("/plan-trip")
+def plan_trip(request: ChatRequest):
+
+    # Step 1: Extract travel details using Gemini
+    prompt = f"""
+    Extract travel information from this message:
+    {request.message}
+
+    Return ONLY valid JSON:
+    {{
+        
+    "destination": "string or null",
+    "departure_city": "departure city or null",
+    "outbound_date": "YYYY-MM-DD or null",
+    "return_date": "YYYY-MM-DD or null",
+    "duration_days": number or null,
+    "budget_inr": number or null,
+    "travellers": number or null
+
+    }}
+
+    Understand English and Tanglish.
+    Do not guess missing information.
+    Convert dates into YYYY-MM-DD format.
+    If the user says "tomorrow" or "next Monday", interpret it relative to the current date.
+    Extract the departure city separately from the destination.
+    Extract the IATA airport codes for departure and arrival cities.
+
+    IMPORTANT:
+    - Always include both departure_id and arrival_id in the JSON.
+    - Chennai = MAA
+    - Goa = GOI
+    - If the departure city is Chennai, departure_id must be MAA.
+    - If the destination is Goa, arrival_id must be GOI.
+    - Never omit these fields.
+    """
+
+    try:
+        import json
+
+        response_text = generate_gemini_content(prompt, json_mode=True)
+        details = json.loads(response_text)
+        
+        # Step 2: Check required information
+        required_fields = [
+         "destination",
+         "departure_city",
+        "departure_city",
+        "outbound_date",
+        "duration_days",
+        "travellers"
+        ]
+
+        missing_fields = [
+            field for field in required_fields
+            if not details.get(field)
+        ]
+
+        if missing_fields:
+            return {
+                "message": "Please provide the missing travel details.",
+                "missing_fields": missing_fields,
+                "extracted_details": details
+            }
+
+        # Step 3: Generate itinerary using Gemini
+        itinerary_request = ItineraryRequest(
+            destination=details["destination"],
+            duration_days=details["duration_days"],
+            travellers=details["travellers"],
+            budget_inr=details.get("budget_inr")
+        )
+
+        itinerary_result = generate_itinerary(itinerary_request)
+        flight_request = FlightRequest(
+        departure_id=details["departure_id"],
+        arrival_id=details["arrival_id"],
+        outbound_date=details["outbound_date"],
+        adults=details["travellers"],
+        return_date=details.get("return_date")
+        )
+        
+        flight_result = search_flights(flight_request)
+        weather_result = get_weather(
+        WeatherRequest(destination=details["destination"])
+        )
+
+        # Step 4: Return complete result
+        return {
+        "travel_details": details,
+        "travel_plan": itinerary_result,
+        "flights": flight_result,
+        "weather": weather_result
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Trip planning failed: {str(e)}"
+        )
